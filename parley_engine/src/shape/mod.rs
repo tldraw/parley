@@ -7,8 +7,11 @@ pub(crate) mod atom;
 mod cache;
 mod cluster;
 mod data;
+mod reshape;
 pub(crate) mod shaped_text;
 pub(crate) mod shaper;
+
+pub use reshape::Reshaper;
 
 pub use cluster::{Char, CharCluster, Coverage, SourceRange, Whitespace};
 pub use data::{Character, CharacterFlags, ShapedCluster};

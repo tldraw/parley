@@ -27,7 +27,8 @@ use crate::{
 
 use core::ops::Range;
 use parley_engine::Atom;
-use parley_engine::shape::{Character, Whitespace};
+use parley_engine::ShapedText;
+use parley_engine::shape::{Character, Reshaper, Whitespace};
 use smallvec::SmallVec;
 
 #[derive(Default)]
@@ -699,8 +700,14 @@ pub struct BreakerState {
     // Saved breaker states for reverting to a previously encountered line-breaking opportunity
     /// Saved breaker state for the last non-emergency line-breaking opportunity
     prev_boundary: Option<PrevBoundaryState>,
-    /// Saved breaker state for the last emergency line-breaking opportunity
-    emergency_boundary: Option<PrevBoundaryState>,
+    /// Saved breaker states for the current line's emergency line-breaking opportunities, in order:
+    /// a split that doesn't fit once its pieces are shaped alone falls back to the one before.
+    emergency_boundaries: Vec<PrevBoundaryState>,
+    /// The shaped cluster the current line starts at.
+    line_start: u32,
+    /// For a line that starts by splitting a word where shaping isn't safe to break: how much wider
+    /// its first piece is shaped on its own than in the word. Zero otherwise.
+    start_delta: f32,
 }
 
 impl Clone for BreakerState {
@@ -720,7 +727,9 @@ impl Clone for BreakerState {
             contributed: self.contributed.clone(),
             subtrees: self.subtrees.clone(),
             prev_boundary: self.prev_boundary.clone(),
-            emergency_boundary: self.emergency_boundary.clone(),
+            emergency_boundaries: self.emergency_boundaries.clone(),
+            line_start: self.line_start,
+            start_delta: self.start_delta,
         }
     }
 
@@ -741,7 +750,9 @@ impl Clone for BreakerState {
             contributed,
             subtrees,
             prev_boundary,
-            emergency_boundary,
+            emergency_boundaries,
+            line_start,
+            start_delta,
         } = source;
         self.items = *items;
         self.lines = *lines;
@@ -757,7 +768,9 @@ impl Clone for BreakerState {
         self.contributed.clone_from(contributed);
         self.subtrees.clone_from(subtrees);
         self.prev_boundary.clone_from(prev_boundary);
-        self.emergency_boundary.clone_from(emergency_boundary);
+        self.emergency_boundaries.clone_from(emergency_boundaries);
+        self.line_start = *line_start;
+        self.start_delta = *start_delta;
     }
 }
 
@@ -778,7 +791,9 @@ impl Default for BreakerState {
             contributed: Vec::new(),
             subtrees: SubtreeHistory::default(),
             prev_boundary: None,
-            emergency_boundary: None,
+            emergency_boundaries: Vec::new(),
+            line_start: 0,
+            start_delta: 0.0,
         }
     }
 }
@@ -877,7 +892,7 @@ impl BreakerState {
     /// Store the current iteration state so that we can revert to it if we later want to take
     /// an *emergency* line breaking opportunity at this point.
     fn mark_emergency_break_opportunity(&mut self) {
-        self.emergency_boundary = Some(PrevBoundaryState {
+        self.emergency_boundaries.push(PrevBoundaryState {
             item_idx: self.item_idx,
             run_idx: self.run_idx,
             cluster_idx: self.cluster_idx,
@@ -969,6 +984,8 @@ pub struct BreakLines<'a, B: Brush> {
     state: BreakerState,
     prev_state: Option<BreakerState>,
     done: bool,
+    /// Shapes the pieces of a word split across lines on their own, as Chromium measures them.
+    reshaper: Reshaper,
 }
 
 impl<'a, B: Brush> BreakLines<'a, B> {
@@ -987,6 +1004,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             state: BreakerState::default(),
             prev_state: None,
             done: false,
+            reshaper: Reshaper::default(),
         };
         this.reset_line();
         this
@@ -1040,13 +1058,15 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         self.state.items = self.lines.line_items.len();
         self.state.lines = self.lines.lines.len();
         self.state.prev_boundary = None;
-        self.state.emergency_boundary = None;
+        self.state.emergency_boundaries.clear();
 
         // `finish_line` reads the line's accumulated vertical metrics from `self.state.line`, so
         // it must run before we reset the per-line running state. It may grow the line (e.g. the
         // trailing line after a final newline), so use the returned height.
         let line_height = self.finish_line(self.lines.lines.len() - 1, line_height, invisible);
         self.reset_line();
+        self.state.line_start = self.state.cluster_idx;
+        self.state.start_delta = 0.0;
 
         self.state.line_y += line_height as f64;
 
@@ -1166,6 +1186,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         let line_indent = self.resolve_indent();
 
         let max_advance = max_advance - line_indent;
+        // What the line's content may measure, as laid out here: a line starting with a piece of a
+        // word shaped on its own (`start_delta`) is that much wider or narrower than its clusters.
+        let fit_advance = max_advance - self.state.start_delta;
 
         // Iterate over remaining runs in the Layout
         let item_count = self.layout.data.items.len();
@@ -1306,7 +1329,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         // If the content fits (the x position does NOT exceed max_advance)
                         //
                         // We simply append the atom to the current line
-                        if next_x <= max_advance {
+                        if next_x <= fit_advance {
                             if max_height_exceeded {
                                 return self.max_height_break_data(line_height);
                             }
@@ -1334,7 +1357,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                 EffectiveSpacing::new(spacing, Justification::NONE, &[]),
                                 item.bidi_level.is_rtl(),
                             );
-                            if all_hang || next_x - hanging <= max_advance {
+                            if all_hang || next_x - hanging <= fit_advance {
                                 if max_height_exceeded {
                                     return self.max_height_break_data(line_height);
                                 }
@@ -1362,16 +1385,25 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             //
                             // We "take" the line-breaking opportunity by starting a new line and resetting our
                             // item/run/cluster iteration state back to how it was when the line-breaking opportunity was encountered
-                            else if let Some(prev_emergency) =
-                                self.state.emergency_boundary.take()
-                            {
+                            else if let Some(prev_emergency) = take_emergency_boundary(
+                                &mut self.state,
+                                &mut self.reshaper,
+                                &self.layout.data.shaped_text,
+                                max_advance,
+                            ) {
                                 self.state
                                     .reset_to(prev_emergency, &mut self.lines.tab_advances);
-                                return self.start_new_line(
+                                let line = self.start_new_line(
                                     BreakReason::Emergency,
                                     max_advance,
                                     line_indent,
                                 );
+                                self.state.start_delta = start_piece_delta(
+                                    &mut self.reshaper,
+                                    &self.layout.data.shaped_text,
+                                    self.state.line_start,
+                                );
+                                return line;
                             }
                             // Case: no line-breaking opportunities available
                             //
@@ -2114,6 +2146,91 @@ fn reorder_line_items(runs: &mut [LineItemData]) {
     }
 }
 
+/// The last of the line's emergency break opportunities whose line still fits in `max_advance`
+/// with the piece of the word it ends shaped on its own, as Chromium's line breaker measures it
+/// (`ShapingLineBreaker`): kerning and contextual alternates across the split no longer apply.
+/// Without one that fits, the first, as Chromium breaks a word too wide for any split after its
+/// first letter.
+fn take_emergency_boundary(
+    state: &mut BreakerState,
+    reshaper: &mut Reshaper,
+    text: &ShapedText,
+    max_advance: f32,
+) -> Option<PrevBoundaryState> {
+    let mut boundaries = core::mem::take(&mut state.emergency_boundaries);
+    let index = (0..boundaries.len())
+        .rev()
+        .find(|&i| {
+            let b = &boundaries[i];
+            let end = b.cluster_idx;
+            let start = unsafe_piece_start(text, state.line_start, end);
+            let delta = reshaper.delta(text, start..end);
+            // A piece reaching back to the line's start replaces the start's own correction.
+            let width = if start == state.line_start {
+                b.state.x + delta
+            } else {
+                b.state.x + state.start_delta + delta
+            };
+            width <= max_advance
+        })
+        .unwrap_or(0);
+    (!boundaries.is_empty()).then(|| boundaries.swap_remove(index))
+}
+
+/// Where the piece of a word ending just before cluster `end` starts, if the line breaks there:
+/// the last cluster before it that's safe to break before, within its run and the line (which
+/// starts at `line_start`). `end` itself when it's safe to break before: nothing to shape again.
+fn unsafe_piece_start(text: &ShapedText, line_start: u32, end: u32) -> u32 {
+    let clusters = text.shaped_clusters();
+    let safe = |i: u32| {
+        clusters
+            .get(i as usize)
+            .is_none_or(|c| c.is_safe_to_break_before())
+    };
+    if end == 0 || safe(end) {
+        return end;
+    }
+    let Some(run) = Reshaper::run_of(text, end - 1) else {
+        return end;
+    };
+    let range = &text.runs()[run].shaped_clusters_range;
+    // A run of its own was shaped on its own already.
+    if range.start == end {
+        return end;
+    }
+    let floor = range.start.max(line_start);
+    let mut start = end - 1;
+    while start > floor && !safe(start) {
+        start -= 1;
+    }
+    start
+}
+
+/// For a line starting at cluster `start` by splitting a word where shaping isn't safe to break:
+/// how much wider the word's piece it starts with is shaped on its own, up to the next cluster
+/// that's safe to break before. Zero for a line starting anywhere else.
+fn start_piece_delta(reshaper: &mut Reshaper, text: &ShapedText, start: u32) -> f32 {
+    let clusters = text.shaped_clusters();
+    if clusters
+        .get(start as usize)
+        .is_none_or(|c| c.is_safe_to_break_before())
+    {
+        return 0.0;
+    }
+    let Some(run) = Reshaper::run_of(text, start) else {
+        return 0.0;
+    };
+    let range = text.runs()[run].shaped_clusters_range.clone();
+    if range.start == start {
+        return 0.0;
+    }
+    let mut end = start + 1;
+    while end < range.end && !clusters[end as usize].is_safe_to_break_before() {
+        end += 1;
+    }
+    reshaper.delta(text, start..end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BoxMetrics, BreakerState};
@@ -2149,7 +2266,7 @@ mod tests {
             assert_eq!(state.subtrees.current().len(), 1);
 
             let boundary = if emergency {
-                state.emergency_boundary.take().unwrap()
+                state.emergency_boundaries.pop().unwrap()
             } else {
                 state.prev_boundary.take().unwrap()
             };

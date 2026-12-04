@@ -159,6 +159,7 @@ impl Shaper {
     ) {
         shaped_text.clear();
         shaped_text.has_safe_to_concat_flags = produce_safe_to_concat_flags;
+        shaped_text.set_text(text);
         shaped_text.reserve(text.len());
 
         let char_count = analysis.char_info().len();

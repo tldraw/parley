@@ -5,6 +5,7 @@
 
 use core::ops::Range;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use parlance::{BidiLevel, FontFeature, Language, NormalizedCoord, Script};
 use skrifa::MetadataProvider;
@@ -154,6 +155,8 @@ pub struct ShapedText {
     fonts: Vec<FontInstance>,
     normalized_coords: Vec<NormalizedCoord>,
     features: Vec<FontFeature>,
+    /// The text shaped, so a piece of it can be shaped again on its own ([`Reshaper`](crate::shape::Reshaper)).
+    text: String,
     /// See [`Self::has_safe_to_concat_flags`].
     pub(crate) has_safe_to_concat_flags: bool,
 }
@@ -184,7 +187,21 @@ impl ShapedText {
         self.fonts.clear();
         self.normalized_coords.clear();
         self.features.clear();
+        self.text.clear();
         self.has_safe_to_concat_flags = false;
+    }
+
+    /// The text shaped.
+    #[inline]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Records the text being shaped.
+    #[inline]
+    pub(crate) fn set_text(&mut self, text: &str) {
+        self.text.clear();
+        self.text.push_str(text);
     }
 
     /// Whether this text was shaped with production of [`ShapedCluster::is_safe_to_concat_before`]
