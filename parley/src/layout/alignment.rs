@@ -145,13 +145,22 @@ pub(crate) fn align<B: Brush>(layout: &mut LayoutData<B>) {
     let mut cluster_gaps = core::mem::take(&mut layout.cluster_gaps);
     cluster_gaps.clear();
     for line in &layout.lines {
-        if !line.has_spacing && line.justification.amount_per_opportunity == 0. {
+        // A tab's advance to its stop is a gap too.
+        if !line.has_spacing
+            && line.justification.amount_per_opportunity == 0.
+            && line.tab_advances.start == line.tab_advances.end
+        {
             continue;
         }
+        let tab_advances =
+            &layout.tab_advances[line.tab_advances.start as usize..line.tab_advances.end as usize];
         for item_idx in line.item_range {
             let item = &layout.line_items[item_idx];
-            let spacing =
-                EffectiveSpacing::new(layout.runs[item.index].spacing, line.justification);
+            let spacing = EffectiveSpacing::new(
+                layout.runs[item.index].spacing,
+                line.justification,
+                tab_advances,
+            );
             let gaps_start = (!spacing.is_zero()).then(|| {
                 let gaps_start = cluster_gaps.len() as u32;
                 push_cluster_gaps(

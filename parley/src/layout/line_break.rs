@@ -12,9 +12,10 @@ use parlance::BidiLevel;
 
 use crate::inline_box::{LayoutInlineBox, inline_object_box_index};
 use crate::layout::Style;
-use crate::layout::data::{AlignedSubtreeOffset, run_box_metrics};
+use crate::layout::data::{AlignedSubtreeOffset, TabAdvance, run_box_metrics};
 use crate::layout::spacing::{EffectiveSpacing, Justification, Spacing, is_word_separator};
 use crate::layout::style_metrics::{BoxMetrics, StyleMetrics, inline_box_placement};
+use crate::layout::tab::tab_advance;
 use crate::layout::whitespace::{atom_hanging_advance, whitespace_hangs};
 use crate::layout::{BreakReason, Layout, LayoutData, LineData, LineItemData, LineMetrics, Run};
 use crate::style::Brush;
@@ -32,6 +33,9 @@ struct LineLayout {
     lines: Vec<LineData>,
     line_items: Vec<LineItemData>,
     aligned_subtree_offsets: Vec<AlignedSubtreeOffset>,
+    /// The advances of the tabs placed so far, in logical order: those of the committed lines,
+    /// followed by those of the line being built. See [`LayoutData::tab_advances`].
+    tab_advances: Vec<TabAdvance>,
 }
 
 impl LineLayout {
@@ -42,6 +46,7 @@ impl LineLayout {
             &mut self.aligned_subtree_offsets,
             &mut layout.aligned_subtree_offsets,
         );
+        core::mem::swap(&mut self.tab_advances, &mut layout.tab_advances);
     }
 
     /// Drops the lines from `len` onwards, along with their aligned subtree offsets.
@@ -52,6 +57,23 @@ impl LineLayout {
             .last()
             .map_or(0, |line| line.aligned_subtree_offsets.end as usize);
         self.aligned_subtree_offsets.truncate(offsets);
+    }
+}
+
+/// Drops the entries of [`LineLayout::tab_advances`] for tabs at or after shaped cluster
+/// `cluster_idx`, i.e., the tabs the breaker is about to visit again after backtracking or
+/// reverting to that point.
+///
+/// Tabs are recorded in logical order, so the table is sorted by cluster and the entries to drop
+/// form its tail. Text without tabs has an empty table and skips the search.
+//
+// Not inlined: this is reached from the breaker's per-cluster loop (through the maximum line
+// height yield), where its code would only take up space.
+#[inline(never)]
+fn truncate_tab_advances(tab_advances: &mut Vec<TabAdvance>, cluster_idx: u32) {
+    if !tab_advances.is_empty() {
+        let len = tab_advances.partition_point(|tab| tab.cluster < cluster_idx);
+        tab_advances.truncate(len);
     }
 }
 
@@ -976,10 +998,42 @@ impl BreakerState {
         self.cluster_idx = line.clusters.end;
     }
 
-    /// Revert boundary state to prev state
-    fn reset_to(&mut self, prev_state: PrevBoundaryState) {
+    /// Size the tab whose shaped cluster is `cluster` and placed at `x`, and record its advance
+    /// for the line, which alignment adds to the tab's (zero) shaped advance as its gap.
+    /// `tab_advances` is [`LineLayout::tab_advances`].
+    ///
+    /// The tab is recorded before the breaker decides whether it fits: if the line breaks before
+    /// it, [`Self::reset_to`] drops the entry again, and if a maximum line height yield
+    /// interrupts, [`BreakLines::max_height_break_data`] does. A tab without an advance (e.g.
+    /// under a zero tab size) gets no entry: a tab the line has no entry for reads as zero.
+    ///
+    /// Tabs are rare, so this is kept out of the per-cluster loop, which only has to test for a
+    /// tab once per atom.
+    #[cold]
+    #[inline(never)]
+    fn size_and_push_tab(
+        &mut self,
+        tab_advances: &mut Vec<TabAdvance>,
+        cluster: u32,
+        x: f32,
+        tab_size: f32,
+        skip_threshold: f32,
+    ) -> f32 {
+        let advance = tab_advance(x, tab_size, skip_threshold);
+        if advance != 0. {
+            // Clusters are consumed in logical order, so the table stays sorted by cluster.
+            debug_assert!(tab_advances.last().is_none_or(|tab| tab.cluster < cluster));
+            tab_advances.push(TabAdvance { cluster, advance });
+        }
+        advance
+    }
+
+    /// Revert boundary state to prev state. `tab_advances` is [`LineLayout::tab_advances`], which
+    /// drops the tabs placed since.
+    fn reset_to(&mut self, prev_state: PrevBoundaryState, tab_advances: &mut Vec<TabAdvance>) {
         self.run_idx = prev_state.run_idx;
         self.cluster_idx = prev_state.cluster_idx;
+        truncate_tab_advances(tab_advances, self.cluster_idx);
         self.floated_box_idx = prev_state.floated_box_idx;
         self.line = prev_state.state;
         self.contributed.truncate(prev_state.contributed_len);
@@ -1075,6 +1129,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         lines.lines.clear();
         lines.line_items.clear();
         lines.aligned_subtree_offsets.clear();
+        lines.tab_advances.clear();
         let mut this = Self {
             layout,
             lines,
@@ -1271,8 +1326,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         }))
     }
 
+    /// Yield because the current atom exceeds the maximum line height. The atom is not consumed,
+    /// so if it is a tab that was just sized, its entry is dropped: the retry sizes it again.
     #[inline(always)]
-    fn max_height_break_data(&self, line_height: f32) -> Option<YieldData> {
+    fn max_height_break_data(&mut self, line_height: f32) -> Option<YieldData> {
+        truncate_tab_advances(&mut self.lines.tab_advances, self.state.cluster_idx);
         Some(YieldData::MaxHeightExceeded(MaxHeightBreakData {
             advance: self.state.line.x,
             line_height,
@@ -1313,6 +1371,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         self.state = state;
         self.lines.truncate(self.state.lines);
         self.lines.line_items.truncate(self.state.items);
+        truncate_tab_advances(&mut self.lines.tab_advances, self.state.cluster_idx);
         self.layout.data.reshaped.truncate(self.state.reshaped);
         self.done = false;
     }
@@ -1488,6 +1547,18 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             .gaps(whitespace, cluster.is_default_ignorable())
                             .total();
                     }
+                    // A tab shapes to no advance (and gets no spacing): it is sized to its tab
+                    // stop here and recorded for the line. A line's reshaped start never holds
+                    // one, as a tab is safe to break before.
+                    if whitespace == Whitespace::Tab && !in_reshaped_start {
+                        advance = self.state.size_and_push_tab(
+                            &mut self.lines.tab_advances,
+                            cluster_idx,
+                            self.state.line.x + line_indent,
+                            style.tab_size,
+                            style.tab_skip_threshold,
+                        );
+                    }
                 } else if cluster.is_soft_wrap_opportunity_before()
                     && self.state.line.text_wrap_mode == TextWrapMode::Wrap
                     && self.state.line.x != 0.0
@@ -1574,7 +1645,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     // item/run/cluster iteration state back to how it was when the line-breaking opportunity was encountered
                     else if let Some(prev) = self.state.prev_boundary.take() {
                         let position = prev.position;
-                        self.state.reset_to(prev);
+                        self.state.reset_to(prev, &mut self.lines.tab_advances);
                         if self.overflows_once_reshaped(max_advance, position) {
                             return self.break_line_again(position);
                         }
@@ -1586,7 +1657,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     // item/run/cluster iteration state back to how it was when the line-breaking opportunity was encountered
                     else if let Some(prev_emergency) = self.state.emergency_boundary.take() {
                         let position = prev_emergency.position;
-                        self.state.reset_to(prev_emergency);
+                        self.state
+                            .reset_to(prev_emergency, &mut self.lines.tab_advances);
                         if self.overflows_once_reshaped(max_advance, position) {
                             return self.break_line_again(position);
                         }
@@ -1700,6 +1772,17 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     advance += spacing
                         .gaps(whitespace, cluster.is_default_ignorable())
                         .total();
+                }
+                // Tabs are sized to their tab stop, as in `break_next`.
+                if is_atom_start && whitespace == Whitespace::Tab && !in_reshaped_start {
+                    let style = &self.layout.data.styles[cluster.style_index as usize];
+                    advance = self.state.size_and_push_tab(
+                        &mut self.lines.tab_advances,
+                        cluster_idx,
+                        self.state.line.x + line_indent,
+                        style.tab_size,
+                        style.tab_skip_threshold,
+                    );
                 }
                 // Note the line may end inside a shaped cluster (e.g., inside a ligature). The line
                 // then gets reshaped.
@@ -2110,9 +2193,15 @@ fn commit_line<B: Brush>(
         BreakReason::Regular | BreakReason::Emergency => f32::INFINITY,
         BreakReason::Explicit | BreakReason::None => advance - max_advance,
     };
+    // The line's tab advances follow those of the committed lines.
+    let tab_advances_start = lines
+        .lines
+        .last()
+        .map_or(0, |line| line.tab_advances.end as usize);
     let (hanging_advance, justification_end_char, hanging_opportunities) = hanging_whitespace(
         layout,
         &lines.line_items[start_item_idx..end_item_idx],
+        &lines.tab_advances[tab_advances_start..],
         overflow,
     );
     // The word separators counted as the line was built include the line's hanging whitespace, and
@@ -2151,6 +2240,10 @@ fn commit_line<B: Brush>(
             ..Default::default()
         },
         aligned_subtree_offsets: Range::default(),
+        tab_advances: Range {
+            start: tab_advances_start as u32,
+            end: lines.tab_advances.len() as u32,
+        },
     });
 
     // Reset state for the new line
@@ -2262,6 +2355,7 @@ fn edge_is_unsafe_to_break(shaped_text: &ShapedText, char: u32, cluster: u32) ->
 fn hanging_whitespace<B: Brush>(
     layout: &Layout<B>,
     line_items: &[LineItemData],
+    tab_advances: &[TabAdvance],
     overflow: f32,
 ) -> (f32, u32, u32) {
     let mut hanging_whitespace_advance = 0.;
@@ -2284,6 +2378,7 @@ fn hanging_whitespace<B: Brush>(
         let effective_spacing = EffectiveSpacing::new(
             layout.data.runs[line_item.index].spacing,
             Justification::NONE,
+            tab_advances,
         );
         let slice = line_item.slice(&layout.data);
 
@@ -2303,6 +2398,7 @@ fn hanging_whitespace<B: Brush>(
                             letter: 0.,
                         },
                         Justification::NONE,
+                        tab_advances,
                     )
                 } else {
                     effective_spacing
@@ -2454,6 +2550,7 @@ fn reorder_line_items(runs: &mut [LineItemData]) {
 #[cfg(test)]
 mod tests {
     use super::{BoxMetrics, BreakerState};
+    use alloc::vec::Vec;
 
     #[test]
     fn subtree_extents_restored_at_break_opportunities() {
@@ -2489,7 +2586,7 @@ mod tests {
             } else {
                 state.prev_boundary.take().unwrap()
             };
-            state.reset_to(boundary);
+            state.reset_to(boundary, &mut Vec::new());
             let expected = if emergency { 12. } else { 9. };
             assert_eq!(state.line.box_metrics.line_height(), expected);
             assert_eq!(subtree_height(&state), expected);

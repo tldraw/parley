@@ -238,6 +238,7 @@ fn create_root_style() -> TextStyle<'static, 'static, ColorBrush> {
         white_space_collapse: WhiteSpaceCollapse::PreserveBreaks,
         // Only affects the `TreeBuilder`, which collapses white space.
         collapsed_space: crate::CollapsedSpace::Space,
+        tab_size: crate::TabSize::new(40.),
     }
 }
 
@@ -276,6 +277,7 @@ fn set_root_style(rb: &mut RangedBuilder<'_, ColorBrush>) {
     rb.push_default(StyleProperty::WhiteSpaceCollapse(
         WhiteSpaceCollapse::PreserveBreaks,
     ));
+    rb.push_default(StyleProperty::TabSize(crate::TabSize::new(40.)));
 }
 
 /// Test that all the builders have the same default behavior.
