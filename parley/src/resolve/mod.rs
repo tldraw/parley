@@ -18,7 +18,7 @@ use crate::font::FontContext;
 use crate::style::TextStyle;
 use crate::util::nearly_eq;
 use crate::{CollapsedSpace, TextWrapMode, WhiteSpaceCollapse, WordBreak};
-use crate::{LineBreak, LineHeight, OverflowWrap, VerticalAlign, layout};
+use crate::{LineBreak, LineHeight, OverflowWrap, TabSize, VerticalAlign, layout};
 use core::borrow::Borrow;
 use core::range::Range;
 use fontique::FamilyId;
@@ -168,6 +168,7 @@ impl ResolveContext {
             StyleProperty::TextWrapMode(value) => TextWrapMode(*value),
             StyleProperty::WhiteSpaceCollapse(value) => WhiteSpaceCollapse(*value),
             StyleProperty::CollapsedSpace(value) => CollapsedSpace(*value),
+            StyleProperty::TabSize(value) => TabSize(value.scale(scale)),
         }
     }
 
@@ -210,6 +211,7 @@ impl ResolveContext {
             text_wrap_mode: raw_style.text_wrap_mode,
             white_space_collapse: raw_style.white_space_collapse,
             collapsed_space: raw_style.collapsed_space,
+            tab_size: raw_style.tab_size.scale(scale),
         }
     }
 
@@ -402,6 +404,8 @@ pub(crate) enum ResolvedProperty<B: Brush> {
     WhiteSpaceCollapse(WhiteSpaceCollapse),
     /// The character that collapsible whitespace collapses to.
     CollapsedSpace(CollapsedSpace),
+    /// The distance between tab stops, and the tab's skip threshold.
+    TabSize(TabSize),
 }
 
 /// Flattened group of style properties.
@@ -452,6 +456,8 @@ pub(crate) struct ResolvedStyle<B: Brush> {
     pub(crate) white_space_collapse: WhiteSpaceCollapse,
     /// The character that collapsible whitespace collapses to.
     pub(crate) collapsed_space: CollapsedSpace,
+    /// The distance between tab stops, and the tab's skip threshold.
+    pub(crate) tab_size: TabSize,
 }
 
 impl<B: Brush> ResolvedStyle<B> {
@@ -486,6 +492,7 @@ impl<B: Brush> ResolvedStyle<B> {
             TextWrapMode(value) => self.text_wrap_mode = value,
             WhiteSpaceCollapse(value) => self.white_space_collapse = value,
             CollapsedSpace(value) => self.collapsed_space = value,
+            TabSize(value) => self.tab_size = value,
         }
     }
 
@@ -519,10 +526,14 @@ impl<B: Brush> ResolvedStyle<B> {
             TextWrapMode(value) => self.text_wrap_mode == *value,
             WhiteSpaceCollapse(value) => self.white_space_collapse == *value,
             CollapsedSpace(value) => self.collapsed_space == *value,
+            TabSize(value) => self.tab_size.nearly_eq(*value),
         }
     }
 
-    pub(crate) fn as_layout_style(&self) -> layout::Style<B> {
+    /// The style as the layout sees it. `root_font_size` is the font size of the layout's root
+    /// style, which the default skip threshold of a tab is relative to (see
+    /// [`TabSize::skip_threshold`]).
+    pub(crate) fn as_layout_style(&self, root_font_size: f32) -> layout::Style<B> {
         layout::Style {
             parent: self.parent,
             brush: self.brush.clone(),
@@ -533,6 +544,8 @@ impl<B: Brush> ResolvedStyle<B> {
             overflow_wrap: self.overflow_wrap,
             text_wrap_mode: self.text_wrap_mode,
             white_space_collapse: self.white_space_collapse,
+            tab_size: self.tab_size.size,
+            tab_skip_threshold: self.tab_size.skip_threshold.unwrap_or(0.5 * root_font_size),
             locale: self.locale,
         }
     }

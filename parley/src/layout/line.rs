@@ -408,6 +408,18 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                         self.offset += cluster.advance + gaps.total();
                         return Some(self.positioned_inline_box(box_index, x));
                     }
+                    // A glyph run positions its glyphs by their advances alone, so a gap without
+                    // glyphs (a tab's advance to its stop) can't sit inside one: end the glyph run
+                    // being accumulated, and shift the next one.
+                    let gap = cluster_gaps.map_or(0., |cluster_gaps| {
+                        cluster_gaps[cluster_idx as usize].total()
+                    });
+                    if gap != 0. {
+                        if glyph_run_style_index.is_some() {
+                            break;
+                        }
+                        self.offset += gap;
+                    }
                     // The invariant of glyph runs is that each glyph has the same style index.
                     // As such, a glyphless cluster doesn't need to break the run, even if it
                     // is a style change. TODO: Is that reasonable/correct?
